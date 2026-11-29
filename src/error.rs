@@ -22,9 +22,9 @@ pub enum Error {
     MaxSpeedRead(#[source] std::io::Error),
     #[error("Cannot parse maximum fan speed")]
     MaxSpeedParse(#[source] std::num::ParseIntError),
+    #[error("Invalid fan speed bounds: min ({0}) > max ({1})")]
+    InvalidSpeedBounds(u32, u32),
 
-    #[error("Cannot read pid file")]
-    PidRead(#[source] std::io::Error),
     #[error("Cannot write pid file")]
     PidWrite(#[source] std::io::Error),
     #[error("Cannot delete pid file")]
