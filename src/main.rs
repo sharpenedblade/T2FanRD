@@ -11,8 +11,10 @@
 
 use std::{
     io::{ErrorKind, Read, Seek, Write},
+    num::ParseIntError,
     path::PathBuf,
     process::ExitCode,
+    str::FromStr,
     sync::{atomic::AtomicBool, Arc},
 };
 
@@ -21,12 +23,14 @@ use fan_controller::FanController;
 use nonempty::NonEmpty as NonEmptyVec;
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-use config::load_fan_configs;
+use config::load_configs;
 use error::{Error, Result};
+use sensor::{highest_speed_fraction, open_sensors, Sensor};
 
 mod config;
 mod error;
 mod fan_controller;
+mod sensor;
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("This tool is only developed for Linux systems.");
@@ -125,16 +129,22 @@ fn check_pid_file() -> Result<()> {
     std::fs::write(PID_FILE, current_pid).map_err(Error::PidWrite)
 }
 
-fn read_temp_file(temp_file: &mut std::fs::File, temp_buf: &mut String) -> Result<u8> {
+fn read_millidegrees<T: FromStr<Err = ParseIntError>>(
+    temp_file: &mut std::fs::File,
+    temp_buf: &mut String,
+) -> Result<T> {
+    temp_buf.clear();
     temp_file
         .read_to_string(temp_buf)
         .map_err(Error::TempRead)?;
 
     temp_file.rewind().map_err(Error::TempSeek)?;
 
-    let temp = temp_buf.trim_end().parse::<u32>().map_err(Error::TempParse);
-    temp_buf.clear();
-    temp.map(|t| (t / 1000) as u8)
+    temp_buf.trim_end().parse().map_err(Error::TempParse)
+}
+
+fn read_temp_file(temp_file: &mut std::fs::File, temp_buf: &mut String) -> Result<u8> {
+    read_millidegrees::<u32>(temp_file, temp_buf).map(|t| (t / 1000) as u8)
 }
 
 fn find_temp_file(temps: glob::Paths, temp_buf: &mut String) -> Option<std::fs::File> {
@@ -181,13 +191,14 @@ fn start_temp_loop(
     mut temp_buffer: String,
     mut cpu_temp_file: std::fs::File,
     mut gpu_temp_file: Option<std::fs::File>,
+    sensors: &mut [Sensor],
     fans: &NonEmptyVec<FanController>,
 ) -> Result<()> {
     let cancellation_token = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGINT, cancellation_token.clone()).map_err(Error::Signal)?;
     signal_hook::flag::register(SIGTERM, cancellation_token.clone()).map_err(Error::Signal)?;
 
-    let mut last_temp = 0;
+    let mut last_inputs = None;
     let mut temps = ArrayDeque::<u8, 50, arraydeque::Wrapping>::new();
     let mut was_long_sleep = false;
     while !cancellation_token.load(std::sync::atomic::Ordering::Relaxed) {
@@ -213,13 +224,14 @@ fn start_temp_loop(
 
         let sum_temp: u16 = temps.iter().map(|t| *t as u16).sum();
         let mean_temp = sum_temp / (temps.len() as u16);
-        if mean_temp == last_temp {
+        let sensor_speed_fraction = highest_speed_fraction(sensors, &mut temp_buffer);
+        if last_inputs == Some((mean_temp, sensor_speed_fraction)) {
             std::thread::sleep(std::time::Duration::from_secs(1));
             was_long_sleep = true;
         } else {
-            last_temp = mean_temp;
+            last_inputs = Some((mean_temp, sensor_speed_fraction));
             for fan in fans {
-                fan.set_speed(fan.calc_speed(mean_temp as u8))?;
+                fan.set_speed(fan.calc_speed(mean_temp as u8, sensor_speed_fraction))?;
             }
 
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -254,9 +266,10 @@ fn real_main() -> Result<()> {
     let mut temp_buffer = String::new();
 
     let fan_paths = find_fan_paths()?;
-    let fans = load_fan_configs(fan_paths)?;
+    let (fans, sensor_configs) = load_configs(fan_paths)?;
     let cpu_temp_file = find_cpu_temp_file(&mut temp_buffer)?;
     let gpu_temp_file = find_gpu_temp_file(&mut temp_buffer)?;
+    let mut sensors = open_sensors(sensor_configs)?;
 
     println!();
     enable_macsmc_manual_support()?;
@@ -264,7 +277,13 @@ fn real_main() -> Result<()> {
         fan.set_manual(true)?;
     }
 
-    let res = start_temp_loop(temp_buffer, cpu_temp_file, gpu_temp_file, &fans);
+    let res = start_temp_loop(
+        temp_buffer,
+        cpu_temp_file,
+        gpu_temp_file,
+        &mut sensors,
+        &fans,
+    );
     println!("T2 Fan Daemon is shutting down...");
     for fan in fans {
         fan.set_manual(false)?;
@@ -274,5 +293,19 @@ fn real_main() -> Result<()> {
     match (res, pid_res) {
         (Err(err), _) | (_, Err(err)) => Err(err),
         (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_cpu_or_gpu_reading_is_rejected() {
+        let path = std::env::temp_dir().join(format!("t2fanrd-negative-{}", std::process::id()));
+        std::fs::write(&path, "-5000\n").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_temp_file(&mut file, &mut String::new()).is_err());
     }
 }

@@ -1,7 +1,7 @@
 use std::io::{IsTerminal, Write};
 
 use crate::{
-    config::{FanConfig, SpeedCurve},
+    config::FanConfig,
     error::{Error, Result},
     FanPath,
 };
@@ -83,37 +83,52 @@ impl FanController {
         Ok(())
     }
 
-    pub fn calc_speed(&self, temp: u8) -> u32 {
+    pub fn calc_speed(&self, temp: u8, sensor_speed_fraction: f32) -> u32 {
         if self.config.always_full_speed {
             return self.max_speed;
         }
 
-        if temp <= self.config.low_temp {
-            return self.min_speed;
-        }
-        if temp >= self.config.high_temp {
-            return self.max_speed;
-        }
+        let fraction = self
+            .config
+            .curve
+            .speed_fraction(temp as f32)
+            .max(sensor_speed_fraction);
+        (fraction * (self.max_speed - self.min_speed) as f32) as u32 + self.min_speed
+    }
+}
 
-        let temp = temp as u32;
-        let low_temp = self.config.low_temp as u32;
-        let high_temp = self.config.high_temp as u32;
-        match self.config.speed_curve {
-            SpeedCurve::Linear => {
-                ((temp - low_temp) as f32 / (high_temp - low_temp) as f32
-                    * (self.max_speed - self.min_speed) as f32) as u32
-                    + self.min_speed
-            }
-            SpeedCurve::Exponential => {
-                ((temp - low_temp).pow(3) as f32 / (high_temp - low_temp).pow(3) as f32
-                    * (self.max_speed - self.min_speed) as f32) as u32
-                    + self.min_speed
-            }
-            SpeedCurve::Logarithmic => {
-                (((temp - low_temp) as f32).log((high_temp - low_temp) as f32)
-                    * (self.max_speed - self.min_speed) as f32) as u32
-                    + self.min_speed
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Curve, CurveShape};
+
+    fn fan(always_full_speed: bool) -> FanController {
+        FanController {
+            manual_file: None,
+            output_file: std::fs::File::open("/dev/null").unwrap(),
+            config: FanConfig {
+                curve: Curve {
+                    low_temp: 55,
+                    high_temp: 80,
+                    shape: CurveShape::Linear,
+                },
+                always_full_speed,
+            },
+            min_speed: 1250,
+            max_speed: 6250,
         }
+    }
+
+    #[test]
+    fn fan_that_is_always_at_full_speed_ignores_temperatures() {
+        assert_eq!(fan(true).calc_speed(20, 0.0), 6250);
+    }
+
+    #[test]
+    fn highest_requested_speed_wins() {
+        let fan = fan(false);
+        assert_eq!(fan.calc_speed(50, 0.0), 1250);
+        assert_eq!(fan.calc_speed(50, 0.5), 3750);
+        assert_eq!(fan.calc_speed(80, 0.5), 6250);
     }
 }

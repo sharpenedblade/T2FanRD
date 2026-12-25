@@ -43,7 +43,7 @@
                     type  = lib.types.int;
                     default = 75;
                     example = 80;
-                    description = "Temperature in Celsius that will trigger a higher fan speed.";
+                    description = "Temperature in Celsius that will trigger the maximum fan speed.";
                   };
 
                   speed_curve = lib.mkOption {
@@ -64,7 +64,10 @@
               default = {};
               description = ''
                 An attribute set where each attribute is a fan to configure
-                with its settings.
+                with its settings, or an extra temperature sensor named
+                Sensor_<name>. Set low_temp and high_temp for a sensor, the
+                defaults are meant for a CPU. always_full_speed has no effect
+                on a sensor.
               '';
               example = lib.literalExample ''{
                 Fan1 = {
@@ -78,6 +81,10 @@
                   high_temp = 70;
                   speed_curve = "linear";
                   always_full_speed = false;
+                };
+                Sensor_Ts1S = {
+                  low_temp = 40;
+                  high_temp = 44;
                 };
               };'';
             };

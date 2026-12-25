@@ -44,6 +44,8 @@ pub enum Error {
     ),
     #[error("Missing Fan{0} in config file")]
     MissingFanConfig(usize),
+    #[error("Section [{0}]: {1}")]
+    ConfigSection(String, Box<Error>),
     #[error("Missing {0} in config file")]
     MissingConfigValue(&'static str),
     #[error("Invalid {0} in config file")]
